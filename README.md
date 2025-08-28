@@ -47,6 +47,10 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/gianlucaf81/ausilio/refs
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/gianlucaf81/ausilio/refs/heads/main/ausilio_en_v0.2.sh)"
 ```
+**Version 0.3** Includes the selection of the disk where to perform the virtual machine creation.
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/gianlucaf81/ausilio/refs/heads/main/ausilio_en_v0.3.sh)"
+```
 
 ![](https://github.com/gianlucaf81/ausilio/blob/d4b7211e7fd1f07bf15d09831dfe85e0a6192a45/media/ausilio_en.gif)
 
