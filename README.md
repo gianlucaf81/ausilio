@@ -11,7 +11,7 @@ Una volta creata la VM avviarla e seguire le indicazioni dalla shell della VM st
 Per entrare nell'interfaccia del NAS usare l'ip suggerito dall'interfaccia stessa oppure cercarlo con Advanced Ip Scanner oppure con find.synology.com
 L'ip sarà di tipo 192.168.1.123:5000
 
-**⚠️ ATTENZIONE:** DSM non è in grado di rilevare i dati smart dei dischi passati direttamente così, per questa funzionalità serve passare alla VM l'intero controller SATA.
+**⚠️ ATTENZIONE:** DSM non è in grado di rilevare i dati smart dei dischi passati direttamente così, per questa funzionalità serve passare alla VM l'intero controller SATA, usando la Versione 0.2
 
 📥 **Per eseguire lo script in italiano**, usare questo comando nella shell principale di Proxmox:
 
@@ -35,7 +35,7 @@ Once the VM is created, start it and follow the instructions shown in the VM she
 To access the NAS interface, use the IP address suggested by the VM interface, or find it using Advanced IP Scanner or via find.synology.com.
 The IP address will typically look like 192.168.1.123:5000.
 
-**⚠️ WARNING:** DSM is not able to read S.M.A.R.T. data from disks passed through directly this way. To enable this functionality, you need to passthrough the entire SATA controller to the VM.
+**⚠️ WARNING:** DSM is not able to read S.M.A.R.T. data from disks passed through directly this way. To enable this functionality, you need to passthrough the entire SATA controller to the VM using Version 0.2 or later.
 
 📥 **To run the script in English**, use this command from the main Proxmox shell:
 
