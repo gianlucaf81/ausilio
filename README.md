@@ -55,4 +55,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/gianlucaf81/ausilio/refs
 ![](https://github.com/gianlucaf81/ausilio/blob/d4b7211e7fd1f07bf15d09831dfe85e0a6192a45/media/ausilio_en.gif)
 
 
-
+**Guida all'installazione di Proxmox e creazione della VM (Italiano)**
+<a href="http://www.youtube.com/watch?feature=player_embedded&v=W4aesN00tCY
+" target="_blank"><img src="http://img.youtube.com/vi/W4aesN00tCY/0.jpg" 
+alt="IMAGE ALT TEXT HERE" width="800"  border="5" /></a>
