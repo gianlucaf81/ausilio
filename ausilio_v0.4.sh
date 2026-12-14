@@ -241,7 +241,7 @@ while :; do
 done
 
 summary="VM $vmid · $name
-RAM $ram MiB · CPU $cores
+RAM $ram MiB · CPU host · $cores $(tr_msg core cores)
 Bridge $bridge · Storage $storage
 OVMF · Q35 · SATA0 ARC
 $details"
@@ -292,7 +292,7 @@ install_vm() {
     check_id
     verify_devices
     err=$(tr_msg 'Creazione VM fallita.' 'VM creation failed.')
-    qm create "$vmid" --name "$name" --ostype l26 --memory "$ram" --cores "$cores" \
+    qm create "$vmid" --name "$name" --ostype l26 --memory "$ram" --cores "$cores" --cpu host \
         --net0 "virtio,bridge=$bridge" --bios ovmf --machine q35 --onboot 0 \
         --agent enabled=1 --serial0 socket || fail "$err"
     err=$(tr_msg 'VM incompleta. Verifica' 'Incomplete VM. Check')" qm config $vmid"
