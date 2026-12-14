@@ -36,13 +36,47 @@ fail() {
     exit 1
 }
 (( EUID == 0 )) || fail "$(tr_msg 'Eseguire come root.' 'Run as root.')"
-for cmd in qm pvesh pvesm whiptail curl jq unzip sha256sum lsblk swapon nproc awk grep readlink mktemp; do
+for cmd in qm pvesh pvesm nproc awk; do
     command -v "$cmd" >/dev/null || fail "$(tr_msg 'Comando mancante' 'Missing command'): $cmd"
 done
 ui() {
     whiptail --title "$title" --cancel-button "$(tr_msg Annulla Cancel)" \
         --yes-button "$(tr_msg Sì Yes)" --no-button No "$@"
 }
+# Resolve optional host packages only for the selected operation.
+require_tools() {
+    local tool pkg answer
+    local -a missing=() packages=()
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null && continue
+        case "$tool" in
+            jq|curl|unzip|whiptail) pkg=$tool ;;
+            lspci) pkg=pciutils ;;
+            lsblk|swapon) pkg=util-linux ;;
+            *) fail "$(tr_msg 'Comando mancante' 'Missing command'): $tool" ;;
+        esac
+        missing+=("$tool")
+        [[ " ${packages[*]} " == *" $pkg "* ]] || packages+=("$pkg")
+    done
+    (( ${#missing[@]} )) || return 0
+    if (( preview )) || ! command -v apt-get >/dev/null; then
+        fail "$(tr_msg 'Pacchetti necessari' 'Required packages'): ${packages[*]}"
+    fi
+    local prompt
+    prompt="$(tr_msg 'Installare questi pacchetti sul nodo Proxmox?' 'Install these packages on the Proxmox host?') ${packages[*]}"
+    if command -v whiptail >/dev/null; then
+        ui --defaultno --yesno "$prompt" 10 72 || exit 0
+    else
+        read -rp "$prompt $(tr_msg '[s/N]' '[y/N]') " answer || exit 0
+        [[ $lang == it && $answer == [sS] || $lang == en && $answer == [yY] ]] || exit 0
+    fi
+    apt-get update || printf '%s\n' "$(tr_msg 'Aggiornamento indici fallito. Provo con quelli disponibili.' 'Index update failed. Trying available indexes.')" >&2
+    apt-get install -y --no-remove "${packages[@]}" || fail "$(tr_msg 'Installazione fallita' 'Installation failed'): ${packages[*]}"
+    for tool in "${missing[@]}"; do
+        command -v "$tool" >/dev/null || fail "$(tr_msg 'Comando ancora mancante' 'Command still missing'): $tool"
+    done
+}
+require_tools whiptail
 ask() {
     reply=$(ui "$@" 3>&1 1>&2 2>&3)
     case $? in 0) ;; 1|255) exit 0 ;; *) fail "$(tr_msg 'Errore interfaccia' 'Dialog error')" ;; esac
@@ -137,6 +171,9 @@ args=()
 disks=()
 details=$(tr_msg Nessuno None)
 opts=()
+if [[ $mode != NONE ]]; then
+    require_tools lsblk swapon grep readlink
+fi
 if [[ $mode == DISKS ]]; then
     inventory
     declare -A seen=()
@@ -159,7 +196,7 @@ if [[ $mode == DISKS ]]; then
         details+="SATA$((i+1)) ${disks[i]}"$'\n'
     done
 elif [[ $mode == PCI ]]; then
-    command -v lspci >/dev/null || fail "lspci (pciutils)"
+    require_tools lspci
     inventory
     for path in /sys/bus/pci/devices/*; do
         [[ $(<"$path/class") =~ ^0x01(04|06|07) ]] || continue
@@ -191,6 +228,7 @@ ui --defaultno --yesno "$summary
 
 $(tr_msg 'Cercare la versione ARC più recente?' 'Look up the latest ARC release?')" 22 78 || exit 0
 
+require_tools curl jq unzip sha256sum mktemp
 work=$(mktemp -d /var/tmp/ausilio.XXXXXXXXXX) || fail "$invalid"
 cleanup() {
     if [[ $work == /var/tmp/ausilio.?????????? && -d $work ]]; then
