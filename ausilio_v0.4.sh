@@ -104,11 +104,29 @@ done
 ask --menu "$(tr_msg 'Ponte di rete' 'Network bridge')" 16 70 7 "${opts[@]}"
 bridge=$reply
 opts=()
-stores=$(LC_ALL=C pvesm status --content images) || fail "$invalid"
+require_tools mktemp
+work=$(mktemp -d /var/tmp/ausilio.XXXXXXXXXX) || fail "$invalid"
+cleanup() {
+    if [[ $work == /var/tmp/ausilio.?????????? && -d $work ]]; then
+        rm -f -- "$work/release.json" "$work/arc.zip" "$work/arc.img" "$work/log" "$work/pvesm.err"
+        rmdir -- "$work"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# Keep diagnostics separate from the storage table, without probing twice.
+if ! stores=$(LC_ALL=C pvesm status --content images 2>"$work/pvesm.err"); then
+    cat "$work/pvesm.err" >&2
+    fail "$(tr_msg 'Lettura degli storage fallita.' 'Failed to read storage status.')"
+fi
 while read -r id type status rest; do
     [[ $status == active ]] && opts+=("$id" "$type")
 done <<< "$stores"
-(( ${#opts[@]} )) || fail "$invalid"
+if (( ! ${#opts[@]} )); then
+    cat "$work/pvesm.err" >&2
+    fail "$(tr_msg 'Nessuno storage attivo per i dischi VM.' 'No active storage for VM disks.')"
+fi
 ask --menu "$(tr_msg 'Storage per ARC ed EFI' 'Storage for ARC and EFI')" 16 72 7 "${opts[@]}"
 storage=$reply
 
@@ -168,7 +186,7 @@ while :; do
     mode=$reply
     args=()
     disks=()
-    details=$(tr_msg Nessuno None)
+    details=$(tr_msg 'Dispositivi aggiuntivi: Nessuno' 'Additional devices: None')
     opts=()
     if [[ $mode != NONE ]]; then
         require_tools lsblk swapon
@@ -238,16 +256,7 @@ ui --defaultno --yesno "$summary
 
 $(tr_msg 'Scaricare ARC e creare la VM?' 'Download ARC and create the VM?')" 22 78 || exit 0
 
-require_tools curl jq unzip sha256sum mktemp
-work=$(mktemp -d /var/tmp/ausilio.XXXXXXXXXX) || fail "$invalid"
-cleanup() {
-    if [[ $work == /var/tmp/ausilio.?????????? && -d $work ]]; then
-        rm -f -- "$work/release.json" "$work/arc.zip" "$work/arc.img" "$work/log"
-        rmdir -- "$work"
-    fi
-}
-trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+require_tools curl jq unzip sha256sum
 fetch() { curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 20 --max-time 1800 -o "$2" "$1"; }
 verify_devices() {
     [[ $mode != NONE ]] || return 0
