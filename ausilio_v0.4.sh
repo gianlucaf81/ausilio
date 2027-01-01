@@ -37,7 +37,7 @@ for cmd in qm pvesh pvesm nproc awk grep readlink; do
 done
 ui() {
     whiptail --title "$title" --cancel-button "$(tr_msg Annulla Cancel)" \
-        --yes-button "$(tr_msg SÃ¬ Yes)" --no-button No "$@"
+        --yes-button "$(tr_msg Sì Yes)" --no-button No "$@"
 }
 # Resolve optional host packages only for the selected operation.
 require_tools() {
@@ -232,7 +232,7 @@ def row_text(row, width):
         reason = reason.replace(original, shorter)
     reason = reason[:max(12, width-22)]
     remaining = max(10, width-len(reason)-3)
-    description = description if len(description) <= remaining else description[:remaining-1]+'â€¦'
+    description = description if len(description) <= remaining else description[:remaining-1]+'…'
     return description+' - '+reason
 
 def native_checklist(rows):
@@ -414,7 +414,7 @@ while :; do
         [[ -n $reply ]] || continue
         mapfile -t disks <<< "$reply"
         if (( ${#disks[@]} > 5 )); then
-            ui --msgbox "$(tr_msg 'Massimo 5 dischi. SATA0 Ã¨ riservata ad ARC.' 'Maximum 5 disks. SATA0 is reserved for ARC.')" 9 70
+            ui --msgbox "$(tr_msg 'Massimo 5 dischi. SATA0 è riservata ad ARC.' 'Maximum 5 disks. SATA0 is reserved for ARC.')" 9 70
             continue
         fi
         details=''
@@ -446,16 +446,16 @@ while :; do
     break
 done
 
-summary="VM $vmid Â· $name
-RAM $ram MiB Â· CPU host Â· $cores $(tr_msg core cores)
-Bridge $bridge Â· Storage $storage
-OVMF Â· Q35 Â· SATA0 ARC
+summary="VM $vmid · $name
+RAM $ram MiB · CPU host · $cores $(tr_msg core cores)
+Bridge $bridge · Storage $storage
+OVMF · Q35 · SATA0 ARC
 $details"
 if [[ $mode != NONE ]]; then
-    summary+=$'\n'"$(tr_msg 'Verifica uso esclusivo e backup. DSM puÃ² cancellare i dati! I dischi fisici sono esclusi dal backup VM.' 'Verify exclusive use and backups. DSM can erase data! Physical disks are excluded from VM backups.')"
+    summary+=$'\n'"$(tr_msg 'Verifica uso esclusivo e backup. DSM può cancellare i dati! I dischi fisici sono esclusi dal backup VM.' 'Verify exclusive use and backups. DSM can erase data! Physical disks are excluded from VM backups.')"
 fi
 if (( preview )); then
-    printf '%s\n%s\n' "$(tr_msg 'Anteprima Â· Nessuna modifica' 'Preview Â· No changes')" "$summary"
+    printf '%s\n%s\n' "$(tr_msg 'Anteprima · Nessuna modifica' 'Preview · No changes')" "$summary"
     exit 0
 fi
 ui --defaultno --yesno "$summary
@@ -513,7 +513,7 @@ install_vm() {
     qm set "$vmid" --boot 'order=sata0' "${args[@]}" || fail "$err"
     step 100 'Completato' 'Completed'
 }
-install_vm 3>&1 >"$work/log" 2>&1 | ui --gauge "ARC Â· VM $vmid" 9 70 0
+install_vm 3>&1 >"$work/log" 2>&1 | ui --gauge "ARC · VM $vmid" 9 70 0
 status=("${PIPESTATUS[@]}")
 if (( status[0] || status[1] )); then
     tail -n 15 "$work/log" >&2
@@ -522,4 +522,4 @@ fi
 tag=$(jq -r '.tag_name' "$work/release.json")
 ui --msgbox "$(tr_msg 'VM creata e lasciata spenta. Controlla la configurazione prima di avviarla.' 'VM created and left stopped. Review the configuration before starting it.')
 
-VM $vmid Â· $name Â· ARC $tag" 11 74
+VM $vmid · $name · ARC $tag" 11 74
