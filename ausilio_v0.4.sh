@@ -193,6 +193,7 @@ safe_disk() {
 disk_picker() {
     python3 - "$work/disk-options" "$lang" <<'PY'
 import os
+import re
 import sys
 import textwrap
 
@@ -234,6 +235,44 @@ def toggle_selection(rows, selected, index):
 def selected_keys(rows, selected):
     return [row[0] for row in rows if row[3] and row[0] in selected][:5]
 
+def dialog_theme(curses):
+    # Match newt/whiptail's palette, including user NEWT_COLORS overrides.
+    palette = {
+        'root': ('white', 'blue'), 'window': ('black', 'lightgray'),
+        'border': ('black', 'lightgray'), 'shadow': ('white', 'black'),
+        'title': ('red', 'lightgray'), 'textbox': ('black', 'lightgray'),
+        'listbox': ('black', 'lightgray'), 'actlistbox': ('lightgray', 'blue'),
+        'button': ('lightgray', 'red'), 'actbutton': ('red', 'lightgray'),
+        'disentry': ('gray', 'lightgray'),
+    }
+    names = {name: index for index, name in enumerate((
+        'black', 'red', 'green', 'brown', 'blue', 'magenta', 'cyan', 'lightgray',
+        'gray', 'brightred', 'brightgreen', 'yellow', 'brightblue', 'brightmagenta', 'brightcyan', 'white'))}
+    colors = os.environ.get('NEWT_COLORS')
+    if colors is None:
+        path = os.environ.get('NEWT_COLORS_FILE', '/etc/newt/palette')
+        try:
+            with open(path, encoding='utf-8', errors='replace') as source:
+                colors = source.read(16384)
+        except OSError:
+            colors = ''
+    for key, foreground, background in re.findall(r'([a-z]+)=([a-z]+),([a-z]+)', colors):
+        if key in palette and foreground in names and background in names:
+            palette[key] = (foreground, background)
+    theme = dict.fromkeys(palette, curses.A_NORMAL)
+    if curses.has_colors():
+        curses.start_color()
+        for pair, (key, (foreground, background)) in enumerate(palette.items(), 1):
+            fg, bg = names[foreground], names[background]
+            bold = curses.A_BOLD if fg >= 8 and curses.COLORS < 16 else 0
+            try:
+                curses.init_pair(pair, fg % curses.COLORS, bg % curses.COLORS)
+                theme[key] = curses.color_pair(pair) | bold
+            except curses.error:
+                pass
+    theme['disentry'] |= curses.A_DIM
+    return theme
+
 def main():
     import curses
     rows = read_options(sys.argv[1])
@@ -246,87 +285,108 @@ def main():
     def screen(stdscr):
         curses.curs_set(0)
         stdscr.keypad(True)
-        available_color = 0
-        if curses.has_colors():
-            curses.start_color()
-            try:
-                curses.use_default_colors()
-                curses.init_pair(1, curses.COLOR_GREEN, -1)
-                available_color = curses.color_pair(1)
-            except curses.error:
-                pass
+        theme = dialog_theme(curses)
+        stdscr.bkgd(' ', theme['root'])
         selected = set()
         cursor = next((i for i, row in enumerate(rows) if row[3]), 0)
         first = 0
+        focus = 0  # list, Ok, Cancel
         notice = ''
 
-        def put(win, y, x, text, width, attr=0):
+        def put(win, y, x, text, width, attr=None):
             try:
-                win.addnstr(y, x, text, max(0, width), attr)
+                win.addnstr(y, x, text, max(0, width), theme['textbox'] if attr is None else attr)
             except curses.error:
                 pass
 
         while True:
             stdscr.erase()
             height, width = stdscr.getmaxyx()
-            if height < 14 or width < 50:
-                put(stdscr, 0, 0, message('Allarga la finestra. Esc: indietro.', 'Enlarge the terminal. Esc: back.'), width-1)
+            if height < 18 or width < 50:
+                put(stdscr, 0, 0, message('Allarga la finestra. Esc: indietro.', 'Enlarge the terminal. Esc: back.'), width-1, theme['root'])
                 stdscr.refresh()
                 if stdscr.getch() in (27, ord('q'), ord('Q')):
                     return None
                 continue
-            h, w = min(height-2, max(16, 10+3*len(rows))), min(width-2, 100)
-            win = curses.newwin(h, w, (height-h)//2, (width-w)//2)
+            h, w = min(height-3, max(18, 12+3*len(rows))), min(width-6, 100)
+            top, left = (height-h)//2, (width-w)//2
+            shadow = curses.newwin(h, w, top+1, left+2)
+            shadow.bkgd(' ', theme['shadow'])
+            shadow.erase()
+            win = curses.newwin(h, w, top, left)
+            win.bkgd(' ', theme['window'])
+            win.erase()
+            win.attrset(theme['border'])
             win.box()
-            put(win, 0, 3, ' Ausilio 0.4 | '+message('Dischi fisici', 'Physical disks')+' ', w-6, curses.A_BOLD)
+            heading = ' Ausilio 0.4 | Arc Loader '
+            put(win, 0, max(2, (w-len(heading))//2), heading, w-4, theme['title'])
+            put(win, 2, 3, message('Seleziona da 1 a 5 dischi', 'Select 1 to 5 disks'), w-6)
             count = sum(row[3] for row in rows)
-            put(win, 2, 3, message('Rilevati', 'Detected')+f': {len(rows)} | '+message('Disponibili', 'Available')+f': {count} | '+message('Selezionati', 'Selected')+f': {len(selected)}/5', w-6)
-            visible = max(1, (h-8)//3)
+            put(win, 3, 3, message('Rilevati', 'Detected')+f': {len(rows)} | '+message('Disponibili', 'Available')+f': {count} | '+message('Selezionati', 'Selected')+f': {len(selected)}/5', w-6)
+            visible = max(1, (h-10)//3)
             if cursor < first:
                 first = cursor
             elif cursor >= first+visible:
                 first = cursor-visible+1
             for position, row in enumerate(rows[first:first+visible], first):
                 key, description, reason, available = row
-                y = 4+(position-first)*3
+                y = 5+(position-first)*3
                 marker = '[x]' if key in selected and available else '[ ]' if available else '[-]'
-                attr = curses.A_NORMAL if available else curses.A_DIM
-                if position == cursor:
-                    attr |= curses.A_REVERSE
+                attr = theme['listbox'] if available else theme['disentry']
+                if position == cursor and focus == 0:
+                    attr = theme['actlistbox'] if available else attr | curses.A_UNDERLINE
                 put(win, y, 3, marker+' '+description, w-6, attr)
                 status = message('Disponibile', 'Available') if available else message('Non disponibile', 'Unavailable')+' - '+reason
                 for line_number, line in enumerate(textwrap.wrap(status, max(1, w-10))[:2]):
-                    put(win, y+1+line_number, 7, line, w-10, available_color if available else curses.A_DIM)
+                    put(win, y+1+line_number, 7, line, w-10, theme['textbox'])
             if not rows:
-                put(win, 4, 3, message('Nessun disco rilevato.', 'No disks detected.'), w-6)
+                put(win, 5, 3, message('Nessun disco rilevato.', 'No disks detected.'), w-6)
             if not notice and count == 0:
                 status = message('Nessun disco selezionabile. Esc: indietro.', 'No selectable disks. Esc: back.')
             else:
-                status = notice or message('Spazio: seleziona | Invio: continua | Esc: indietro', 'Space: select | Enter: continue | Esc: back')
-            put(win, h-3, 3, status, w-6)
+                status = notice or message('Spazio: seleziona | Tab: pulsanti | Invio: Ok', 'Space: select | Tab: buttons | Enter: Ok')
+            put(win, h-5, 3, status, w-6)
             if len(rows) > visible:
-                put(win, h-2, 3, f'{first+1}-{min(first+visible,len(rows))} / {len(rows)}', w-6, curses.A_DIM)
-            stdscr.refresh()
-            win.refresh()
+                put(win, h-4, 3, f'{first+1}-{min(first+visible,len(rows))} / {len(rows)}', w-6)
+            ok_label = '< Ok >'
+            cancel_label = '< '+message('Annulla', 'Cancel')+' >'
+            button_start = max(3, (w-len(ok_label)-len(cancel_label)-8)//2)
+            ok_style = theme['disentry'] if not selected else theme['actbutton'] if focus == 1 else theme['button']
+            put(win, h-3, button_start, ok_label, len(ok_label), ok_style)
+            put(win, h-3, button_start+len(ok_label)+8, cancel_label, len(cancel_label), theme['actbutton'] if focus == 2 else theme['button'])
+            stdscr.noutrefresh()
+            shadow.noutrefresh()
+            win.noutrefresh()
+            curses.doupdate()
             pressed = stdscr.getch()
             notice = ''
             if pressed in (27, ord('q'), ord('Q')):
                 return None
-            if rows and pressed in (curses.KEY_UP, ord('k')):
+            if pressed == 9:
+                focus = (focus+1) % 3
+            elif pressed == curses.KEY_BTAB:
+                focus = (focus-1) % 3
+            elif focus and pressed in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                focus = 2 if focus == 1 else 1
+            elif focus and pressed == curses.KEY_UP:
+                focus = 0
+            elif rows and focus == 0 and pressed in (curses.KEY_UP, ord('k')):
                 cursor = max(0, cursor-1)
-            elif rows and pressed in (curses.KEY_DOWN, ord('j')):
+            elif rows and focus == 0 and pressed in (curses.KEY_DOWN, ord('j')):
                 cursor = min(len(rows)-1, cursor+1)
-            elif rows and pressed == curses.KEY_NPAGE:
+            elif rows and focus == 0 and pressed == curses.KEY_NPAGE:
                 cursor = min(len(rows)-1, cursor+visible)
-            elif rows and pressed == curses.KEY_PPAGE:
+            elif rows and focus == 0 and pressed == curses.KEY_PPAGE:
                 cursor = max(0, cursor-visible)
-            elif pressed == ord(' '):
+            elif focus == 0 and pressed == ord(' '):
                 outcome = toggle_selection(rows, selected, cursor)
                 if outcome == 'unavailable':
                     notice = message('Disco non selezionabile.', 'This disk cannot be selected.')
                 elif outcome == 'limit':
                     notice = message('Massimo 5 dischi. SATA0 è riservata ad ARC.', 'Maximum 5 disks. SATA0 is reserved for ARC.')
-            elif pressed in (10, 13, curses.KEY_ENTER):
+            elif pressed in (10, 13, curses.KEY_ENTER) or (focus and pressed == ord(' ')):
+                if focus == 2:
+                    return None
                 keys = selected_keys(rows, selected)
                 if keys:
                     return keys
