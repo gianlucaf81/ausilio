@@ -37,7 +37,7 @@ for cmd in qm pvesh pvesm nproc awk grep readlink; do
 done
 ui() {
     whiptail --title "$title" --cancel-button "$(tr_msg Annulla Cancel)" \
-        --yes-button "$(tr_msg Sì Yes)" --no-button No "$@"
+        --yes-button "$(tr_msg SÃ¬ Yes)" --no-button No "$@"
 }
 # Resolve optional host packages only for the selected operation.
 require_tools() {
@@ -187,22 +187,18 @@ safe_disk() {
     disk_problem=''
     return 0
 }
-# Keep unavailable disks visible without making them selectable. Whiptail's
-# checklist cannot disable individual rows; use the standard Python curses UI
-# for this screen only. Its result goes to stdout, its display to /dev/tty.
+# Native whiptail checklist widgets, with unavailable rows disabled.
 disk_picker() {
     python3 - "$work/disk-options" "$lang" <<'PY'
+import ctypes as C
+from ctypes.util import find_library
+import locale
 import os
-import re
 import sys
-import textwrap
 
 language = sys.argv[2]
 def message(it, en):
     return it if language == 'it' else en
-
-def clean(value):
-    return ''.join(char if char.isprintable() else ' ' for char in value)
 
 def read_options(path):
     with open(path, 'rb') as source:
@@ -217,186 +213,132 @@ def read_options(path):
         key, description, reason, available = values[offset:offset+4]
         if available not in ('0', '1') or not key:
             raise ValueError('Invalid disk inventory')
+        clean = lambda text: ''.join(c if c.isprintable() else ' ' for c in text)
         rows.append((key, clean(description), clean(reason), available == '1'))
     return rows
 
-def toggle_selection(rows, selected, index):
-    if not rows or not rows[index][3]:
-        return 'unavailable'
-    key = rows[index][0]
-    if key in selected:
-        selected.remove(key)
-    elif len(selected) >= 5:
-        return 'limit'
-    else:
-        selected.add(key)
-    return 'ok'
-
-def selected_keys(rows, selected):
-    return [row[0] for row in rows if row[3] and row[0] in selected][:5]
-
-def dialog_theme(curses):
-    # Match newt/whiptail's palette, including user NEWT_COLORS overrides.
-    palette = {
-        'root': ('white', 'blue'), 'window': ('black', 'lightgray'),
-        'border': ('black', 'lightgray'), 'shadow': ('white', 'black'),
-        'title': ('red', 'lightgray'), 'textbox': ('black', 'lightgray'),
-        'listbox': ('black', 'lightgray'), 'actlistbox': ('lightgray', 'blue'),
-        'button': ('lightgray', 'red'), 'actbutton': ('red', 'lightgray'),
-        'disentry': ('gray', 'lightgray'),
+def row_text(row, width):
+    _, description, reason, available = row
+    if available:
+        return description[:width]
+    replacements = {
+        'Filesystem presente:': 'Filesystem:', 'Existing filesystem:': 'Filesystem:',
+        'In uso da altri volumi (LVM/RAID):': 'LVM/RAID in uso:',
+        'Used by other volumes (LVM/RAID):': 'LVM/RAID in use:',
+        'In uso da una VM o un container:': 'In uso VM/CT:',
+        'Used by a VM or container:': 'Used by VM/CT:',
     }
-    names = {name: index for index, name in enumerate((
-        'black', 'red', 'green', 'brown', 'blue', 'magenta', 'cyan', 'lightgray',
-        'gray', 'brightred', 'brightgreen', 'yellow', 'brightblue', 'brightmagenta', 'brightcyan', 'white'))}
-    colors = os.environ.get('NEWT_COLORS')
-    if colors is None:
-        path = os.environ.get('NEWT_COLORS_FILE', '/etc/newt/palette')
-        try:
-            with open(path, encoding='utf-8', errors='replace') as source:
-                colors = source.read(16384)
-        except OSError:
-            colors = ''
-    for key, foreground, background in re.findall(r'([a-z]+)=([a-z]+),([a-z]+)', colors):
-        if key in palette and foreground in names and background in names:
-            palette[key] = (foreground, background)
-    theme = dict.fromkeys(palette, curses.A_NORMAL)
-    if curses.has_colors():
-        curses.start_color()
-        for pair, (key, (foreground, background)) in enumerate(palette.items(), 1):
-            fg, bg = names[foreground], names[background]
-            bold = curses.A_BOLD if fg >= 8 and curses.COLORS < 16 else 0
-            try:
-                curses.init_pair(pair, fg % curses.COLORS, bg % curses.COLORS)
-                theme[key] = curses.color_pair(pair) | bold
-            except curses.error:
-                pass
-    theme['disentry'] |= curses.A_DIM
-    return theme
+    for original, shorter in replacements.items():
+        reason = reason.replace(original, shorter)
+    reason = reason[:max(12, width-22)]
+    remaining = max(10, width-len(reason)-3)
+    description = description if len(description) <= remaining else description[:remaining-1]+'â€¦'
+    return description+' - '+reason
+
+def native_checklist(rows):
+    # Use the same libnewt widgets, window and buttons as whiptail's checklist.
+    # Its command-line interface does not expose per-checkbox disabled flags.
+    library = find_library('newt')
+    if not library:
+        raise RuntimeError(message('Libreria di whiptail non disponibile.', 'Whiptail library unavailable.'))
+    lib = C.CDLL(library)
+    ptr, integer, text = C.c_void_p, C.c_int, C.c_char_p
+    def api(name, result, *arguments):
+        function = getattr(lib, name)
+        function.restype, function.argtypes = result, list(arguments)
+        return function
+    init = api('newtInit', integer)
+    clear = api('newtCls', None)
+    finish = api('newtFinished', integer)
+    dimensions = api('newtGetScreenSize', None, C.POINTER(integer), C.POINTER(integer))
+    window = api('newtCenteredWindow', integer, C.c_uint, C.c_uint, text)
+    pop = api('newtPopWindow', None)
+    form = api('newtForm', ptr, ptr, ptr, integer)
+    add = api('newtFormAddComponent', None, ptr, ptr)
+    destroy = api('newtFormDestroy', None, ptr)
+    run = api('newtRunForm', ptr, ptr)
+    background = api('newtFormSetBackground', None, ptr, integer)
+    form_height = api('newtFormSetHeight', None, ptr, integer)
+    form_width = api('newtFormSetWidth', None, ptr, integer)
+    textbox = api('newtTextbox', ptr, integer, integer, integer, integer, integer)
+    set_text = api('newtTextboxSetText', None, ptr, text)
+    checkbox = api('newtCheckbox', ptr, integer, integer, text, C.c_char, text, C.POINTER(C.c_char))
+    flags = api('newtCheckboxSetFlags', None, ptr, integer, integer)
+    value = api('newtCheckboxGetValue', C.c_char, ptr)
+    scrollbar = api('newtVerticalScrollbar', ptr, integer, integer, integer, integer, integer)
+    button = api('newtCompactButton', ptr, integer, integer, text)
+    locale.setlocale(locale.LC_ALL, '')
+    initialized, opened, outer = False, False, None
+    try:
+        if init() != 0:
+            raise RuntimeError(message('Terminale non disponibile.', 'Terminal unavailable.'))
+        initialized = True
+        clear()
+        columns, lines = integer(), integer()
+        dimensions(C.byref(columns), C.byref(lines))
+        width, height = min(78, columns.value-2), min(19, lines.value-2)
+        if width < 45 or height < 10:
+            raise RuntimeError(message('Allarga la finestra del terminale.', 'Enlarge the terminal window.'))
+        if window(width, height, b'Ausilio 0.4 | Arc Loader') != 0:
+            raise RuntimeError(message('Finestra non disponibile.', 'Window unavailable.'))
+        opened = True
+        outer = form(None, None, 0)
+        prompt = textbox(1, 0, width-2, 1, 64)  # NEWT_FLAG_WRAP
+        set_text(prompt, message('Seleziona da 1 a 5 dischi', 'Select 1 to 5 disks').encode())
+        add(outer, prompt)
+        visible = max(1, min(9, height-6))
+        bar = scrollbar(width-4, 2, visible, 9, 10) if len(rows) > visible else None
+        if bar:
+            add(outer, bar)
+        listing = form(bar, None, 0)
+        background(listing, 9)  # NEWT_COLORSET_CHECKBOX, as in whiptail
+        components, states, labels = [], [], []
+        for index, row in enumerate(rows):
+            label = row_text(row, width-8).encode()
+            labels.append(label)
+            state = C.c_char(b' ')
+            states.append(state)
+            widget = checkbox(2, 2+index, label, b' ', None, C.byref(state))
+            flags(widget, 1, 0)  # NEWT_FLAG_RETURNEXIT / NEWT_FLAGS_SET
+            if not row[3]:
+                flags(widget, 8, 0)  # NEWT_FLAG_DISABLED: native color and no focus
+            add(listing, widget)
+            components.append(widget)
+        form_height(listing, visible)
+        form_width(listing, width-10)
+        add(outer, listing)
+        ok = button((width-18)//3, height-2, b'Ok')
+        cancel = button(((width-18)//3)*2+9, height-2, message('Annulla', 'Cancel').encode())
+        add(outer, ok)
+        add(outer, cancel)
+        while True:
+            answer = run(outer)
+            if not answer or answer == cancel:
+                return None
+            selected = [row[0] for row, widget in zip(rows, components) if row[3] and value(widget) != b' ']
+            if selected:
+                return selected
+            set_text(prompt, message('Nessun disco disponibile selezionato.', 'No available disk selected.').encode())
+    finally:
+        if outer:
+            destroy(outer)
+        if opened:
+            pop()
+        if initialized:
+            finish()
 
 def main():
-    import curses
     rows = read_options(sys.argv[1])
-    output = os.dup(sys.stdout.fileno())
-    terminal = os.open('/dev/tty', os.O_RDWR)
-    os.dup2(terminal, 0)
-    os.dup2(terminal, 1)
-    os.close(terminal)
-
-    def screen(stdscr):
-        curses.curs_set(0)
-        stdscr.keypad(True)
-        theme = dialog_theme(curses)
-        stdscr.bkgd(' ', theme['root'])
-        selected = set()
-        cursor = next((i for i, row in enumerate(rows) if row[3]), 0)
-        first = 0
-        focus = 0  # list, Ok, Cancel
-        notice = ''
-
-        def put(win, y, x, text, width, attr=None):
-            try:
-                win.addnstr(y, x, text, max(0, width), theme['textbox'] if attr is None else attr)
-            except curses.error:
-                pass
-
-        while True:
-            stdscr.erase()
-            height, width = stdscr.getmaxyx()
-            if height < 18 or width < 50:
-                put(stdscr, 0, 0, message('Allarga la finestra. Esc: indietro.', 'Enlarge the terminal. Esc: back.'), width-1, theme['root'])
-                stdscr.refresh()
-                if stdscr.getch() in (27, ord('q'), ord('Q')):
-                    return None
-                continue
-            h, w = min(height-3, max(18, 12+3*len(rows))), min(width-6, 100)
-            top, left = (height-h)//2, (width-w)//2
-            shadow = curses.newwin(h, w, top+1, left+2)
-            shadow.bkgd(' ', theme['shadow'])
-            shadow.erase()
-            win = curses.newwin(h, w, top, left)
-            win.bkgd(' ', theme['window'])
-            win.erase()
-            win.attrset(theme['border'])
-            win.box()
-            heading = ' Ausilio 0.4 | Arc Loader '
-            put(win, 0, max(2, (w-len(heading))//2), heading, w-4, theme['title'])
-            put(win, 2, 3, message('Seleziona da 1 a 5 dischi', 'Select 1 to 5 disks'), w-6)
-            count = sum(row[3] for row in rows)
-            put(win, 3, 3, message('Rilevati', 'Detected')+f': {len(rows)} | '+message('Disponibili', 'Available')+f': {count} | '+message('Selezionati', 'Selected')+f': {len(selected)}/5', w-6)
-            visible = max(1, (h-10)//3)
-            if cursor < first:
-                first = cursor
-            elif cursor >= first+visible:
-                first = cursor-visible+1
-            for position, row in enumerate(rows[first:first+visible], first):
-                key, description, reason, available = row
-                y = 5+(position-first)*3
-                marker = '[x]' if key in selected and available else '[ ]' if available else '[-]'
-                attr = theme['listbox'] if available else theme['disentry']
-                if position == cursor and focus == 0:
-                    attr = theme['actlistbox'] if available else attr | curses.A_UNDERLINE
-                put(win, y, 3, marker+' '+description, w-6, attr)
-                status = message('Disponibile', 'Available') if available else message('Non disponibile', 'Unavailable')+' - '+reason
-                for line_number, line in enumerate(textwrap.wrap(status, max(1, w-10))[:2]):
-                    put(win, y+1+line_number, 7, line, w-10, theme['textbox'])
-            if not rows:
-                put(win, 5, 3, message('Nessun disco rilevato.', 'No disks detected.'), w-6)
-            if not notice and count == 0:
-                status = message('Nessun disco selezionabile. Esc: indietro.', 'No selectable disks. Esc: back.')
-            else:
-                status = notice or message('Spazio: seleziona | Tab: pulsanti | Invio: Ok', 'Space: select | Tab: buttons | Enter: Ok')
-            put(win, h-5, 3, status, w-6)
-            if len(rows) > visible:
-                put(win, h-4, 3, f'{first+1}-{min(first+visible,len(rows))} / {len(rows)}', w-6)
-            ok_label = '< Ok >'
-            cancel_label = '< '+message('Annulla', 'Cancel')+' >'
-            button_start = max(3, (w-len(ok_label)-len(cancel_label)-8)//2)
-            ok_style = theme['disentry'] if not selected else theme['actbutton'] if focus == 1 else theme['button']
-            put(win, h-3, button_start, ok_label, len(ok_label), ok_style)
-            put(win, h-3, button_start+len(ok_label)+8, cancel_label, len(cancel_label), theme['actbutton'] if focus == 2 else theme['button'])
-            stdscr.noutrefresh()
-            shadow.noutrefresh()
-            win.noutrefresh()
-            curses.doupdate()
-            pressed = stdscr.getch()
-            notice = ''
-            if pressed in (27, ord('q'), ord('Q')):
-                return None
-            if pressed == 9:
-                focus = (focus+1) % 3
-            elif pressed == curses.KEY_BTAB:
-                focus = (focus-1) % 3
-            elif focus and pressed in (curses.KEY_LEFT, curses.KEY_RIGHT):
-                focus = 2 if focus == 1 else 1
-            elif focus and pressed == curses.KEY_UP:
-                focus = 0
-            elif rows and focus == 0 and pressed in (curses.KEY_UP, ord('k')):
-                cursor = max(0, cursor-1)
-            elif rows and focus == 0 and pressed in (curses.KEY_DOWN, ord('j')):
-                cursor = min(len(rows)-1, cursor+1)
-            elif rows and focus == 0 and pressed == curses.KEY_NPAGE:
-                cursor = min(len(rows)-1, cursor+visible)
-            elif rows and focus == 0 and pressed == curses.KEY_PPAGE:
-                cursor = max(0, cursor-visible)
-            elif focus == 0 and pressed == ord(' '):
-                outcome = toggle_selection(rows, selected, cursor)
-                if outcome == 'unavailable':
-                    notice = message('Disco non selezionabile.', 'This disk cannot be selected.')
-                elif outcome == 'limit':
-                    notice = message('Massimo 5 dischi. SATA0 è riservata ad ARC.', 'Maximum 5 disks. SATA0 is reserved for ARC.')
-            elif pressed in (10, 13, curses.KEY_ENTER) or (focus and pressed == ord(' ')):
-                if focus == 2:
-                    return None
-                keys = selected_keys(rows, selected)
-                if keys:
-                    return keys
-                notice = message('Seleziona almeno un disco disponibile.', 'Select at least one available disk.')
-
+    output = os.dup(1)
     try:
-        result = curses.wrapper(screen)
-        if result is None:
+        terminal = os.open('/dev/tty', os.O_RDWR)
+        os.dup2(terminal, 0)
+        os.dup2(terminal, 1)
+        os.close(terminal)
+        selected = native_checklist(rows)
+        if selected is None:
             return 1
-        os.write(output, ('\n'.join(result)+'\n').encode('utf-8'))
+        os.write(output, ('\n'.join(selected)+'\n').encode())
         return 0
     finally:
         os.close(output)
@@ -472,7 +414,7 @@ while :; do
         [[ -n $reply ]] || continue
         mapfile -t disks <<< "$reply"
         if (( ${#disks[@]} > 5 )); then
-            ui --msgbox "$(tr_msg 'Massimo 5 dischi. SATA0 è riservata ad ARC.' 'Maximum 5 disks. SATA0 is reserved for ARC.')" 9 70
+            ui --msgbox "$(tr_msg 'Massimo 5 dischi. SATA0 Ã¨ riservata ad ARC.' 'Maximum 5 disks. SATA0 is reserved for ARC.')" 9 70
             continue
         fi
         details=''
@@ -504,16 +446,16 @@ while :; do
     break
 done
 
-summary="VM $vmid · $name
-RAM $ram MiB · CPU host · $cores $(tr_msg core cores)
-Bridge $bridge · Storage $storage
-OVMF · Q35 · SATA0 ARC
+summary="VM $vmid Â· $name
+RAM $ram MiB Â· CPU host Â· $cores $(tr_msg core cores)
+Bridge $bridge Â· Storage $storage
+OVMF Â· Q35 Â· SATA0 ARC
 $details"
 if [[ $mode != NONE ]]; then
-    summary+=$'\n'"$(tr_msg 'Verifica uso esclusivo e backup. DSM può cancellare i dati! I dischi fisici sono esclusi dal backup VM.' 'Verify exclusive use and backups. DSM can erase data! Physical disks are excluded from VM backups.')"
+    summary+=$'\n'"$(tr_msg 'Verifica uso esclusivo e backup. DSM puÃ² cancellare i dati! I dischi fisici sono esclusi dal backup VM.' 'Verify exclusive use and backups. DSM can erase data! Physical disks are excluded from VM backups.')"
 fi
 if (( preview )); then
-    printf '%s\n%s\n' "$(tr_msg 'Anteprima · Nessuna modifica' 'Preview · No changes')" "$summary"
+    printf '%s\n%s\n' "$(tr_msg 'Anteprima Â· Nessuna modifica' 'Preview Â· No changes')" "$summary"
     exit 0
 fi
 ui --defaultno --yesno "$summary
@@ -571,7 +513,7 @@ install_vm() {
     qm set "$vmid" --boot 'order=sata0' "${args[@]}" || fail "$err"
     step 100 'Completato' 'Completed'
 }
-install_vm 3>&1 >"$work/log" 2>&1 | ui --gauge "ARC · VM $vmid" 9 70 0
+install_vm 3>&1 >"$work/log" 2>&1 | ui --gauge "ARC Â· VM $vmid" 9 70 0
 status=("${PIPESTATUS[@]}")
 if (( status[0] || status[1] )); then
     tail -n 15 "$work/log" >&2
@@ -580,4 +522,4 @@ fi
 tag=$(jq -r '.tag_name' "$work/release.json")
 ui --msgbox "$(tr_msg 'VM creata e lasciata spenta. Controlla la configurazione prima di avviarla.' 'VM created and left stopped. Review the configuration before starting it.')
 
-VM $vmid · $name · ARC $tag" 11 74
+VM $vmid Â· $name Â· ARC $tag" 11 74
