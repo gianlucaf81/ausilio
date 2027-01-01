@@ -46,7 +46,7 @@ require_tools() {
     for tool in "$@"; do
         command -v "$tool" >/dev/null && continue
         case "$tool" in
-            jq|curl|unzip|whiptail) pkg=$tool ;;
+            jq|curl|unzip|whiptail|python3) pkg=$tool ;;
             lspci) pkg=pciutils ;;
             lsblk|swapon) pkg=util-linux ;;
             *) fail "$(tr_msg 'Comando mancante' 'Missing command'): $tool" ;;
@@ -108,7 +108,7 @@ require_tools mktemp
 work=$(mktemp -d /var/tmp/ausilio.XXXXXXXXXX) || fail "$invalid"
 cleanup() {
     if [[ $work == /var/tmp/ausilio.?????????? && -d $work ]]; then
-        rm -f -- "$work/release.json" "$work/arc.zip" "$work/arc.img" "$work/log" "$work/pvesm.err"
+        rm -f -- "$work/release.json" "$work/arc.zip" "$work/arc.img" "$work/log" "$work/pvesm.err" "$work/disk-options"
         rmdir -- "$work"
     fi
 }
@@ -145,22 +145,211 @@ inventory() {
 }
 safe_disk() {
     local disk=$1 nodes node fs alias
+    disk_problem=$(tr_msg 'Impossibile verificare il dispositivo.' 'Unable to verify this device.')
     [[ -b $disk && $(lsblk -dnro TYPE "$disk") == disk ]] || return 1
     nodes=$(lsblk -nrpo NAME "$disk") || return 1
     [[ -n $nodes ]] || return 1
+    # Check usage before signatures so system disks get the relevant reason.
     while read -r node; do
-        [[ -b $node && $refs != *"$node"* && $swaps != *"$node"* ]] || return 1
+        [[ -b $node ]] || return 1
+        if [[ $refs == *"$node"* ]]; then
+            disk_problem=$(tr_msg 'In uso da una VM o un container:' 'Used by a VM or container:')" $node"
+            return 1
+        fi
+        if [[ $swaps == *"$node"* ]]; then
+            disk_problem=$(tr_msg 'In uso come swap:' 'Used as swap:')" $node"
+            return 1
+        fi
         local mounts
         mounts=$(lsblk -dnro MOUNTPOINTS "$node") || return 1
-        [[ -z $mounts ]] || return 1
-        compgen -G "/sys/class/block/${node##*/}/holders/*" >/dev/null && return 1
-        fs=$(lsblk -dnro FSTYPE "$node") || return 1
-        [[ -z $fs || $fs == linux_raid_member ]] || return 1
+        if [[ -n $mounts ]]; then
+            disk_problem=$(tr_msg 'Partizione montata:' 'Mounted device:')" $node ($mounts)"
+            return 1
+        fi
+        if compgen -G "/sys/class/block/${node##*/}/holders/*" >/dev/null; then
+            disk_problem=$(tr_msg 'In uso da altri volumi (LVM/RAID):' 'Used by other volumes (LVM/RAID):')" $node"
+            return 1
+        fi
         for alias in /dev/disk/by-*/*; do
-            if [[ $alias -ef $node && $refs == *"$alias"* ]]; then return 1; fi
+            if [[ $alias -ef $node && $refs == *"$alias"* ]]; then
+                disk_problem=$(tr_msg 'In uso da una VM o un container:' 'Used by a VM or container:')" $node"
+                return 1
+            fi
         done
     done <<< "$nodes"
+    while read -r node; do
+        fs=$(lsblk -dnro FSTYPE "$node") || return 1
+        if [[ -n $fs && $fs != linux_raid_member ]]; then
+            disk_problem=$(tr_msg 'Filesystem presente:' 'Existing filesystem:')" $fs ($node)"
+            return 1
+        fi
+    done <<< "$nodes"
+    disk_problem=''
     return 0
+}
+# Keep unavailable disks visible without making them selectable. Whiptail's
+# checklist cannot disable individual rows; use the standard Python curses UI
+# for this screen only. Its result goes to stdout, its display to /dev/tty.
+disk_picker() {
+    python3 - "$work/disk-options" "$lang" <<'PY'
+import os
+import sys
+import textwrap
+
+language = sys.argv[2]
+def message(it, en):
+    return it if language == 'it' else en
+
+def clean(value):
+    return ''.join(char if char.isprintable() else ' ' for char in value)
+
+def read_options(path):
+    with open(path, 'rb') as source:
+        raw = source.read()
+    if not raw:
+        return []
+    values = raw.decode('utf-8', errors='replace').split('\0')
+    if values.pop() != '' or len(values) % 4:
+        raise ValueError('Invalid disk inventory')
+    rows = []
+    for offset in range(0, len(values), 4):
+        key, description, reason, available = values[offset:offset+4]
+        if available not in ('0', '1') or not key:
+            raise ValueError('Invalid disk inventory')
+        rows.append((key, clean(description), clean(reason), available == '1'))
+    return rows
+
+def toggle_selection(rows, selected, index):
+    if not rows or not rows[index][3]:
+        return 'unavailable'
+    key = rows[index][0]
+    if key in selected:
+        selected.remove(key)
+    elif len(selected) >= 5:
+        return 'limit'
+    else:
+        selected.add(key)
+    return 'ok'
+
+def selected_keys(rows, selected):
+    return [row[0] for row in rows if row[3] and row[0] in selected][:5]
+
+def main():
+    import curses
+    rows = read_options(sys.argv[1])
+    output = os.dup(sys.stdout.fileno())
+    terminal = os.open('/dev/tty', os.O_RDWR)
+    os.dup2(terminal, 0)
+    os.dup2(terminal, 1)
+    os.close(terminal)
+
+    def screen(stdscr):
+        curses.curs_set(0)
+        stdscr.keypad(True)
+        available_color = 0
+        if curses.has_colors():
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                curses.init_pair(1, curses.COLOR_GREEN, -1)
+                available_color = curses.color_pair(1)
+            except curses.error:
+                pass
+        selected = set()
+        cursor = next((i for i, row in enumerate(rows) if row[3]), 0)
+        first = 0
+        notice = ''
+
+        def put(win, y, x, text, width, attr=0):
+            try:
+                win.addnstr(y, x, text, max(0, width), attr)
+            except curses.error:
+                pass
+
+        while True:
+            stdscr.erase()
+            height, width = stdscr.getmaxyx()
+            if height < 14 or width < 50:
+                put(stdscr, 0, 0, message('Allarga la finestra. Esc: indietro.', 'Enlarge the terminal. Esc: back.'), width-1)
+                stdscr.refresh()
+                if stdscr.getch() in (27, ord('q'), ord('Q')):
+                    return None
+                continue
+            h, w = min(height-2, max(16, 10+3*len(rows))), min(width-2, 100)
+            win = curses.newwin(h, w, (height-h)//2, (width-w)//2)
+            win.box()
+            put(win, 0, 3, ' Ausilio 0.4 | '+message('Dischi fisici', 'Physical disks')+' ', w-6, curses.A_BOLD)
+            count = sum(row[3] for row in rows)
+            put(win, 2, 3, message('Rilevati', 'Detected')+f': {len(rows)} | '+message('Disponibili', 'Available')+f': {count} | '+message('Selezionati', 'Selected')+f': {len(selected)}/5', w-6)
+            visible = max(1, (h-8)//3)
+            if cursor < first:
+                first = cursor
+            elif cursor >= first+visible:
+                first = cursor-visible+1
+            for position, row in enumerate(rows[first:first+visible], first):
+                key, description, reason, available = row
+                y = 4+(position-first)*3
+                marker = '[x]' if key in selected and available else '[ ]' if available else '[-]'
+                attr = curses.A_NORMAL if available else curses.A_DIM
+                if position == cursor:
+                    attr |= curses.A_REVERSE
+                put(win, y, 3, marker+' '+description, w-6, attr)
+                status = message('Disponibile', 'Available') if available else message('Non disponibile', 'Unavailable')+' - '+reason
+                for line_number, line in enumerate(textwrap.wrap(status, max(1, w-10))[:2]):
+                    put(win, y+1+line_number, 7, line, w-10, available_color if available else curses.A_DIM)
+            if not rows:
+                put(win, 4, 3, message('Nessun disco rilevato.', 'No disks detected.'), w-6)
+            if not notice and count == 0:
+                status = message('Nessun disco selezionabile. Esc: indietro.', 'No selectable disks. Esc: back.')
+            else:
+                status = notice or message('Spazio: seleziona | Invio: continua | Esc: indietro', 'Space: select | Enter: continue | Esc: back')
+            put(win, h-3, 3, status, w-6)
+            if len(rows) > visible:
+                put(win, h-2, 3, f'{first+1}-{min(first+visible,len(rows))} / {len(rows)}', w-6, curses.A_DIM)
+            stdscr.refresh()
+            win.refresh()
+            pressed = stdscr.getch()
+            notice = ''
+            if pressed in (27, ord('q'), ord('Q')):
+                return None
+            if rows and pressed in (curses.KEY_UP, ord('k')):
+                cursor = max(0, cursor-1)
+            elif rows and pressed in (curses.KEY_DOWN, ord('j')):
+                cursor = min(len(rows)-1, cursor+1)
+            elif rows and pressed == curses.KEY_NPAGE:
+                cursor = min(len(rows)-1, cursor+visible)
+            elif rows and pressed == curses.KEY_PPAGE:
+                cursor = max(0, cursor-visible)
+            elif pressed == ord(' '):
+                outcome = toggle_selection(rows, selected, cursor)
+                if outcome == 'unavailable':
+                    notice = message('Disco non selezionabile.', 'This disk cannot be selected.')
+                elif outcome == 'limit':
+                    notice = message('Massimo 5 dischi. SATA0 è riservata ad ARC.', 'Maximum 5 disks. SATA0 is reserved for ARC.')
+            elif pressed in (10, 13, curses.KEY_ENTER):
+                keys = selected_keys(rows, selected)
+                if keys:
+                    return keys
+                notice = message('Seleziona almeno un disco disponibile.', 'Select at least one available disk.')
+
+    try:
+        result = curses.wrapper(screen)
+        if result is None:
+            return 1
+        os.write(output, ('\n'.join(result)+'\n').encode('utf-8'))
+        return 0
+    finally:
+        os.close(output)
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(1)
+    except Exception as error:
+        print(message('Selettore dischi non disponibile:', 'Disk selector unavailable:'), error, file=sys.stderr)
+        sys.exit(2)
+PY
 }
 pci_disks() {
     local addr=$1 path group block disk found=0
@@ -192,20 +381,34 @@ while :; do
         require_tools lsblk swapon
     fi
     if [[ $mode == DISKS ]]; then
+        require_tools python3
         inventory
-        declare -A seen=()
-        for link in /dev/disk/by-id/{wwn-,ata-,scsi-,nvme-}*; do
+        declare -A disk_links=() eligible_disks=()
+        for link in /dev/disk/by-id/{wwn-,ata-,scsi-,nvme-,virtio-}*; do
             [[ -b $link && $link != *-part[0-9]* ]] || continue
             disk=$(readlink -f "$link") || continue
-            [[ -z ${seen[$disk]:-} ]] && safe_disk "$disk" || continue
-            seen[$disk]=1
-            opts+=("${link##*/}" "$(lsblk -dnro NAME,SIZE,MODEL "$disk")" OFF)
+            [[ -z ${disk_links[$disk]:-} ]] || continue
+            disk_links[$disk]=${link##*/}
         done
-        if (( ! ${#opts[@]} )); then
-            ui --msgbox "$(tr_msg 'Nessun disco libero idoneo. I dischi di sistema o in uso sono esclusi.' 'No eligible disk. System disks and disks in use are excluded.')" 9 72
-            continue
-        fi
-        ask --separate-output --checklist "$(tr_msg 'Seleziona da 1 a 5 dischi' 'Select 1 to 5 disks')" 19 78 9 "${opts[@]}"
+        : > "$work/disk-options"
+        for block in /sys/class/block/*; do
+            disk=/dev/${block##*/}
+            [[ -b $disk && $(lsblk -dnro TYPE "$disk") == disk ]] || continue
+            description="$disk $(lsblk -dno SIZE,MODEL "$disk")"
+            key=${disk_links[$disk]:-${disk##*/}}
+            available=0
+            if safe_disk "$disk"; then
+                if [[ -n ${disk_links[$disk]:-} ]]; then
+                    available=1
+                    eligible_disks[$key]=1
+                else
+                    disk_problem=$(tr_msg 'Identificatore stabile del disco non disponibile.' 'No stable disk identifier available.')
+                fi
+            fi
+            printf '%s\0%s\0%s\0%s\0' "$key" "$description" "$disk_problem" "$available" >> "$work/disk-options"
+        done
+        reply=$(disk_picker)
+        case $? in 0) ;; 1) continue ;; *) fail "$(tr_msg 'Errore nel selettore dischi.' 'Disk selector failed.')" ;; esac
         [[ -n $reply ]] || continue
         mapfile -t disks <<< "$reply"
         if (( ${#disks[@]} > 5 )); then
@@ -214,6 +417,7 @@ while :; do
         fi
         details=''
         for i in "${!disks[@]}"; do
+            [[ -n ${eligible_disks[${disks[i]}]:-} ]] || fail "$unsafe"
             link=/dev/disk/by-id/${disks[i]}
             args+=("--sata$((i+1))" "$link,backup=0")
             details+="SATA$((i+1)) ${disks[i]}"$'\n'
