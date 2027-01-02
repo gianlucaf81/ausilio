@@ -139,7 +139,7 @@ inventory() {
     shopt -u nullglob
     refs=''
     if (( ${#files[@]} )); then
-        refs=$(awk '/\/dev\/|hostpci|mapping=/{print}' "${files[@]}") || fail "$unsafe"
+        refs=$(awk '/^unused[0-9]+:/ {next} /\/dev\/|hostpci|mapping=/{print}' "${files[@]}") || fail "$unsafe"
     fi
     swaps=$(swapon --noheadings --raw --show=NAME) || fail "$unsafe"
 }
