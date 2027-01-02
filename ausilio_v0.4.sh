@@ -130,8 +130,8 @@ fi
 ask --menu "$(tr_msg 'Storage per ARC ed EFI' 'Storage for ARC and EFI')" 16 72 7 "${opts[@]}"
 storage=$reply
 
-# Require a dedicated device. Reject mounted devices, holders, host signatures
-# and direct references in cluster guest configurations. DSM RAID is allowed.
+# Require an exclusive device. Existing partitions and filesystems are allowed
+# for DSM migration/recovery. Reject active host use and direct guest references.
 inventory() {
     [[ -d /etc/pve/nodes ]] || fail "$unsafe"
     shopt -s nullglob
@@ -178,11 +178,6 @@ safe_disk() {
         done
     done <<< "$nodes"
     while read -r node; do
-        fs=$(lsblk -dnro FSTYPE "$node") || return 1
-        if [[ -n $fs && $fs != linux_raid_member ]]; then
-            disk_problem=$(tr_msg 'Filesystem presente:' 'Existing filesystem:')" $fs ($node)"
-            return 1
-        fi
     done <<< "$nodes"
     disk_problem=''
     return 0
@@ -359,7 +354,10 @@ pci_disks() {
     local short=${addr#0000:}
     [[ -d $path/iommu_group && $refs != *"${short%.*}"* ]] || return 1
     for group in "$path"/iommu_group/devices/*; do
-        [[ ${group##*/} == "$addr" ]] || return 1
+        member=${group##*/}
+        [[ $member == "$addr" ]] && continue
+        member_class=$(<"/sys/bus/pci/devices/$member/class")
+        [[ $member_class == 0x0600* || $member_class == 0x0604* ]] || return 1
     done
     for block in /sys/class/block/*; do
         [[ ! -e $block/partition && $(readlink -f "$block") == *"/$addr/"* ]] || continue
@@ -434,10 +432,10 @@ while :; do
             opts+=("$addr" "$(lspci -s "$addr")")
         done
         if (( ! ${#opts[@]} )); then
-            ui --msgbox "$(tr_msg 'Nessun controller disponibile con dischi idonei e gruppo IOMMU esclusivo.' 'No available controller with eligible disks and a dedicated IOMMU group.')" 9 72
+            ui --msgbox "$(tr_msg 'Nessun controller compatibile con dischi liberi (escluse le periferiche PCIe non bridge).' 'No compatible controller with free disks (non-bridge PCIe devices excluded).')" 9 72
             continue
         fi
-        ask --menu "$(tr_msg 'Controller con gruppo IOMMU esclusivo' 'Controller in a dedicated IOMMU group')" 17 78 7 "${opts[@]}"
+        ask --menu "$(tr_msg 'Controller compatibile per passthrough' 'Controller compatible with passthrough')" 17 78 7 "${opts[@]}"
         pci=$reply
         signature=$(pci_disks "$pci") || fail "$unsafe"
         details="PCI $pci"$'\n'"$signature"
