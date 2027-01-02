@@ -48,7 +48,7 @@ require_tools() {
         case "$tool" in
             jq|curl|unzip|whiptail|python3) pkg=$tool ;;
             lspci) pkg=pciutils ;;
-            lsblk|swapon) pkg=util-linux ;;
+            lsblk|findmnt) pkg=util-linux ;;
             *) fail "$(tr_msg 'Comando mancante' 'Missing command'): $tool" ;;
         esac
         missing+=("$tool")
@@ -130,56 +130,20 @@ fi
 ask --menu "$(tr_msg 'Storage per ARC ed EFI' 'Storage for ARC and EFI')" 16 72 7 "${opts[@]}"
 storage=$reply
 
-# Require an exclusive device. Existing partitions and filesystems are allowed
-# for DSM migration/recovery. Reject active host use and direct guest references.
-inventory() {
-    [[ -d /etc/pve/nodes ]] || fail "$unsafe"
-    shopt -s nullglob
-    local files=(/etc/pve/nodes/*/{qemu-server,lxc}/*.conf)
-    shopt -u nullglob
-    refs=''
-    if (( ${#files[@]} )); then
-        refs=$(awk '/^unused[0-9]+:/ {next} /\/dev\/|hostpci|mapping=/{print}' "${files[@]}") || fail "$unsafe"
-    fi
-    swaps=$(swapon --noheadings --raw --show=NAME) || fail "$unsafe"
-}
+# Only the Proxmox boot disk is excluded. Existing partitions, filesystems,
+# mounts and VM references are allowed for DSM migration/recovery.
 safe_disk() {
-    local disk=$1 nodes node alias
-    disk_problem=$(tr_msg 'Impossibile verificare il dispositivo.' 'Unable to verify this device.')
+    local disk=$1 root_source root_disk
+    disk_problem=$(tr_msg 'Disco di sistema Proxmox.' 'Proxmox system disk.')
     [[ -b $disk && $(lsblk -dnro TYPE "$disk") == disk ]] || return 1
-    nodes=$(lsblk -nrpo NAME "$disk") || return 1
-    [[ -n $nodes ]] || return 1
-    # Check usage before signatures so system disks get the relevant reason.
-    while read -r node; do
-        [[ -b $node ]] || return 1
-        if [[ $refs == *"$node"* ]]; then
-            disk_problem=$(tr_msg 'In uso da una VM o un container:' 'Used by a VM or container:')" $node"
-            return 1
-        fi
-        if [[ $swaps == *"$node"* ]]; then
-            disk_problem=$(tr_msg 'In uso come swap:' 'Used as swap:')" $node"
-            return 1
-        fi
-        local mounts
-        mounts=$(lsblk -dnro MOUNTPOINTS "$node") || return 1
-        if [[ -n $mounts ]]; then
-            disk_problem=$(tr_msg 'Partizione montata:' 'Mounted device:')" $node ($mounts)"
-            return 1
-        fi
-        if compgen -G "/sys/class/block/${node##*/}/holders/*" >/dev/null; then
-            disk_problem=$(tr_msg 'In uso da altri volumi (LVM/RAID):' 'Used by other volumes (LVM/RAID):')" $node"
-            return 1
-        fi
-        for alias in /dev/disk/by-*/*; do
-            if [[ $alias -ef $node && $refs == *"$alias"* ]]; then
-                disk_problem=$(tr_msg 'In uso da una VM o un container:' 'Used by a VM or container:')" $node"
-                return 1
-            fi
-        done
-    done <<< "$nodes"
+    root_source=$(findmnt --noheadings --output SOURCE /) || return 1
+    root_disk=$(lsblk -s -nrpo NAME "$root_source" | tail -n 1) || return 1
+    [[ -b $root_disk ]] || return 1
+    [[ $disk != "$root_disk" ]] || return 1
     disk_problem=''
     return 0
 }
+
 # Native whiptail checklist widgets, with unavailable rows disabled.
 disk_picker() {
     python3 - "$work/disk-options" "$lang" <<'PY'
@@ -215,11 +179,8 @@ def row_text(row, width):
     if available:
         return description[:width]
     replacements = {
-        'Filesystem presente:': 'Filesystem:', 'Existing filesystem:': 'Filesystem:',
-        'In uso da altri volumi (LVM/RAID):': 'LVM/RAID in uso:',
-        'Used by other volumes (LVM/RAID):': 'LVM/RAID in use:',
-        'In uso da una VM o un container:': 'In uso VM/CT:',
-        'Used by a VM or container:': 'Used by VM/CT:',
+        'Disco di sistema Proxmox.': 'Disco sistema Proxmox:',
+        'Proxmox system disk.': 'Proxmox system disk:',
     }
     for original, shorter in replacements.items():
         reason = reason.replace(original, shorter)
@@ -347,10 +308,9 @@ if __name__ == '__main__':
 PY
 }
 pci_disks() {
-    local addr=$1 path group block disk found=0
+    local addr=$1 path group member member_class block disk found=0
     path=/sys/bus/pci/devices/$addr
-    local short=${addr#0000:}
-    [[ -d $path/iommu_group && $refs != *"${short%.*}"* ]] || return 1
+    [[ -d $path/iommu_group ]] || return 1
     for group in "$path"/iommu_group/devices/*; do
         member=${group##*/}
         [[ $member == "$addr" ]] && continue
@@ -376,11 +336,10 @@ while :; do
     details=$(tr_msg 'Dispositivi aggiuntivi: Nessuno' 'Additional devices: None')
     opts=()
     if [[ $mode != NONE ]]; then
-        require_tools lsblk swapon
+        require_tools lsblk findmnt
     fi
     if [[ $mode == DISKS ]]; then
         require_tools python3
-        inventory
         declare -A disk_links=() eligible_disks=()
         for link in /dev/disk/by-id/{wwn-,ata-,scsi-,nvme-,virtio-}*; do
             [[ -b $link && $link != *-part[0-9]* ]] || continue
@@ -422,7 +381,6 @@ while :; do
         done
     elif [[ $mode == PCI ]]; then
         require_tools lspci
-        inventory
         for path in /sys/bus/pci/devices/*; do
             [[ $(<"$path/class") =~ ^0x01(04|06|07) ]] || continue
             addr=${path##*/}
@@ -430,7 +388,7 @@ while :; do
             opts+=("$addr" "$(lspci -s "$addr")")
         done
         if (( ! ${#opts[@]} )); then
-            ui --msgbox "$(tr_msg 'Nessun controller compatibile con dischi liberi (escluse le periferiche PCIe non bridge).' 'No compatible controller with free disks (non-bridge PCIe devices excluded).')" 9 72
+            ui --msgbox "$(tr_msg 'Nessun controller compatibile con dischi collegati.' 'No compatible controller with attached disks.')" 9 72
             continue
         fi
         ask --menu "$(tr_msg 'Controller compatibile per passthrough' 'Controller compatible with passthrough')" 17 78 7 "${opts[@]}"
@@ -448,7 +406,7 @@ Bridge $bridge · Storage $storage
 OVMF · Q35 · SATA0 ARC
 $details"
 if [[ $mode != NONE ]]; then
-    summary+=$'\n'"$(tr_msg 'Verifica uso esclusivo e backup. DSM può cancellare i dati! I dischi fisici sono esclusi dal backup VM.' 'Verify exclusive use and backups. DSM can erase data! Physical disks are excluded from VM backups.')"
+    summary+=$'\n'"$(tr_msg 'DSM può cancellare i dati. Non avviare contemporaneamente VM che usano gli stessi dischi.' 'DSM can erase data. Do not start VMs using the same disks at the same time.')"
 fi
 if (( preview )); then
     printf '%s\n%s\n' "$(tr_msg 'Anteprima · Nessuna modifica' 'Preview · No changes')" "$summary"
@@ -462,7 +420,6 @@ require_tools curl jq unzip sha256sum
 fetch() { curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 20 --max-time 1800 -o "$2" "$1"; }
 verify_devices() {
     [[ $mode != NONE ]] || return 0
-    inventory
     for id in "${disks[@]}"; do
         disk=$(readlink -f "/dev/disk/by-id/$id") || fail "$unsafe"
         safe_disk "$disk" || fail "$unsafe"
