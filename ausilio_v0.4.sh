@@ -144,7 +144,7 @@ inventory() {
     swaps=$(swapon --noheadings --raw --show=NAME) || fail "$unsafe"
 }
 safe_disk() {
-    local disk=$1 nodes node fs alias
+    local disk=$1 nodes node alias
     disk_problem=$(tr_msg 'Impossibile verificare il dispositivo.' 'Unable to verify this device.')
     [[ -b $disk && $(lsblk -dnro TYPE "$disk") == disk ]] || return 1
     nodes=$(lsblk -nrpo NAME "$disk") || return 1
@@ -176,8 +176,6 @@ safe_disk() {
                 return 1
             fi
         done
-    done <<< "$nodes"
-    while read -r node; do
     done <<< "$nodes"
     disk_problem=''
     return 0
